@@ -107,7 +107,7 @@ HTML;
  */
 echo <<<HTML
 						<li class="sideMenuItem">
-							<a href="/gaelstream" target="_blank" title="Gaelstream">Gaelstream</a> <span class="error">*new*</></span>
+							<a href="https://gaelstream.dasg.ac.uk" target="_blank" title="Gaelstream">Gaelstream</a> <span class="error">*new*</></span>
 						</li>
 HTML;
 

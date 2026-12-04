@@ -2,7 +2,9 @@
 declare(strict_types=1);
 
 
-require_once '../includes/include.php';
+if (PHP_SAPI !== 'cli') { http_response_code(403); exit('Forbidden'); }
+if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
+require_once __DIR__.'/../includes/include.php';
 
 
 if (!defined('DASG_BOOTSTRAPPED')) {
@@ -40,6 +42,7 @@ $dbh = new PDO(
 
 if (!is_dir($outDir) && !mkdir($outDir, 0775, true) && !is_dir($outDir)) {
     throw new RuntimeException("Cannot create $outDir");
+}
 }
 
 final class Run {
@@ -116,13 +119,14 @@ function readDocx(string $path): array {
 
 /** Corpus IDs are metadata regardless of their position in a citation. */
 function anywhereCorpusMarker(string $s): ?string {
-    if (preg_match('/\[#([0-9]+)\]/u', $s, $m)) return '#'.$m[1];
+    if (preg_match('/\[#?([0-9]+)\]/u', $s, $m)) return '#'.$m[1];
+    if (preg_match('/\[(https?:\/\/[^\]]+)\]/u', $s, $m)) return $m[1];
     return null;
 }
 
 function stripMarker(string $s): array {
     if (($id = anywhereCorpusMarker($s)) !== null) {
-        return [trim(preg_replace('/\s*\[#'.preg_quote(substr($id, 1), '/').'\]\s*/u', ' ', $s, 1)), $id];
+        return [trim(preg_replace('/\s*\[(?:#?'.preg_quote(ltrim($id, '#'), '/').')\]\s*/u', ' ', $s, 1)), $id];
     }
     if (preg_match('/\s*\[((?:#?\d+)|#?Not in Corpus|https?:\/\/[^\]]+)\]\s*$/iu', $s, $m, PREG_OFFSET_CAPTURE)) {
         $marker = $m[1][0]; $off = $m[0][1];
@@ -161,7 +165,7 @@ function removeMarkerFromRuns(array $runs): array {
     $full = implode('', array_map(fn($r) => $r->text, $copy));
     // Numeric corpus markers may occur before or after the page locator,
     // within the quotation, or split across Word runs.
-    $pattern = '/\s*\[#[0-9]+\]\s*/u';
+    $pattern = '/\s*\[#\d+\]\s*|\s*\[#?\d+\]\s*$|\[#?\d+\]|\[https?:\/\/[^\]]+\]/u';
     if (preg_match($pattern, $full)) {
         $full = preg_replace($pattern, ' ', $full);
         // Preserve original run styling by removing matched byte ranges
@@ -222,11 +226,12 @@ function getCorpusText(PDO $dbh, string $id): ?array {
     return $cache[$id] = ($row ?: null);
 }
 
-function renderDbReference(PDO $dbh, string $id, string $page, string $issue = ''): string {
+function renderDbReference(PDO $dbh, string $id, string $page, string $issue = '', string $volume = ''): string {
     $text = getCorpusText($dbh, $id);
     if (!$text) throw new RuntimeException("Corpus text {$id} not found in corpus_text");
     $title = (string)($text['short_title'] ?? '');
     $vol = trim((string)($text['vol'] ?? ''));
+    if ($volume !== '' && !preg_match('/^'.preg_quote($volume, '/').'(?:\s|$)/u', $vol)) $vol = $volume;
     $pre = '';
     if (!empty($text['au'])) {
         $pre = '<span class="reference small-caps">'.esc(ucfirst(strtolower((string)$text['au']))).'</span> ';
@@ -236,7 +241,9 @@ function renderDbReference(PDO $dbh, string $id, string $page, string $issue = '
     $inside = $pre.'<i><span class="reference">'.esc($title).'</span></i>';
     if ($vol !== '') $inside .= '<span class="reference"> '.esc($vol).'</span>';
     if ($issue !== '') $inside .= '<span class="reference"> '.esc($issue).'</span>';
-    $html = '<a target="_blank" rel="noopener noreferrer" href="https://dasg.ac.uk/corpus/textmeta.php?text='.rawurlencode($id).'" title="'.esc($title).'">'.$inside.'</a>';
+    $href = 'https://dasg.ac.uk/corpus/textmeta.php?text='.rawurlencode($id);
+    if ($issue !== '') $href .= '&issue='.rawurlencode($issue);
+    $html = '<a target="_blank" rel="noopener noreferrer" href="'.esc($href).'" title="'.esc($title).'">'.$inside.'</a>';
     if ($page !== '') $html .= '<span class="reference"> </span><span class="reference pageref">'.esc($page).'</span>';
     return $html;
 }
@@ -246,7 +253,7 @@ function citationIssuePattern(): string {
     return 'No\.\s*\d+\.?';
 }
 function citationLocatorPattern(): string {
-    return '(?:\[no page number\]|\d+[A-Za-z]?(?:\s*[:.-]\s*\d+)?)';
+    return '(?:\[no page number\]|\d+(?:\s*:\s*\d+|[A-Za-z]|\s*[.-]\s*\d+)?)';
 }
 
 /** Split Word reference runs into a page value and optional issue. Database supplies title/author/volume. */
@@ -258,10 +265,10 @@ function referenceDetails(array $runs): array {
     $page = '';
     $issue = '';
     $locator = citationLocatorPattern();
-    if (preg_match('/(?:^|\s)('.citationIssuePattern().')(?:\s+('.$locator.'))?\s*$/ui', $plain, $m)) {
+    if (preg_match('/(?:^|\s)('.citationIssuePattern().')(?:\s+('.$locator.')\.?)?\s*$/ui', $plain, $m)) {
         $issue = $m[1];
         $page = $m[2] ?? '';
-    } elseif (preg_match('/(?:^|\s)('.$locator.')\s*$/u', $plain, $m)) {
+    } elseif (preg_match('/(?:^|\s)('.$locator.')\.?\s*$/u', $plain, $m)) {
         $page = $m[1];
     }
 
@@ -302,11 +309,16 @@ function citationText(array $runs): string {
 /** Parse the locator from the start of the post-title text, never from quotation words. */
 function partitionCitation(array $runs, bool $forms): array {
     if (!$forms) return [$runs, [], true];
-    $highlight = null; $pos = 0; $titleEnd = null;
+    $highlight = null; $pos = 0; $titleEnd = null; $titleClosed = false;
     foreach ($runs as $r) {
         if ($r->highlight) { $highlight = $pos; break; }
+        if ($titleEnd !== null && !$r->italic && trim($r->text) !== '') $titleClosed = true;
         $pos += strlen($r->text);
-        if ($r->italic && trim($r->text) !== '') $titleEnd = $pos;
+        if (!$titleClosed && $r->italic && trim($r->text) !== '') {
+            // Word often includes the separator space in the italic title run.
+            // Leave it in the post-title tail for the locator pattern.
+            $titleEnd = $pos - (strlen($r->text) - strlen(rtrim($r->text)));
+        }
     }
     $full = citationText($runs);
     $limit = $highlight ?? strlen($full);
@@ -315,9 +327,9 @@ function partitionCitation(array $runs, bool $forms): array {
         // Publication year, Roman volume, issue, biblical book and locator.
         $prefix = '(?:\s+\(\d{4}\))?(?:\s+[IVXLCDM]+(?=\s|$))?(?:\s+'.citationIssuePattern().')?';
         $locator = citationLocatorPattern();
-        $bible = preg_match('/Leabhraiche an t-Seann Tiomnaidh|Tiomnadh Nuadh/iu', substr($full, 0, $titleEnd));
+        $bible = preg_match('/Leabhraich(?:e|ean) an t-Seann Tiomnaidh|Tiomnadh Nuadh/iu', substr($full, 0, $titleEnd));
         $book = $bible ? '(?:\s+(?:[1-3]\s+)?[\p{L}]+\.?)?' : '';
-        if (preg_match('/^'.$prefix.$book.'\s+'.$locator.'(?=\s|$)/iu', $tail, $m)) {
+        if (preg_match('/^'.$prefix.$book.'\s+'.$locator.'\.?(?=\s|$)/iu', $tail, $m)) {
             $boundary = $titleEnd + strlen($m[0]);
             return [...splitRunsAtOffset($runs, $boundary), true];
         }
@@ -325,7 +337,7 @@ function partitionCitation(array $runs, bool $forms): array {
         if (preg_match('/^'.$prefix.'/u', $tail, $m) && $highlight !== null) {
             $boundary = $titleEnd + strlen($m[0]);
             // Keep the original bibliography when no locator can be established.
-            return [...splitRunsAtOffset($runs, $boundary), preg_match('/\(\d{4}\)/', $m[0]) === 1];
+            return [...splitRunsAtOffset($runs, $boundary), preg_match('/\(\d{4}\)/', $m[0]) === 1 || trim($tail) === trim($m[0])];
         }
     }
     // Without reliable title formatting, retain the original text rather than
@@ -339,13 +351,21 @@ function citationBodyHtml(PDO $dbh, array $runs, ?string $marker, string $quoteC
 
     [$refRuns, $quoteRuns, $confident] = partitionCitation($runs, $forms);
     [$page,$issue] = referenceDetails($refRuns);
+    $refText = citationText($refRuns);
+    if (($issue === '' && preg_match('/\bNo\./iu', $refText))
+        || ($page === '' && preg_match('/(?:^|\s)\d[\d\s:.,;-]*$/u', trim($refText)))) {
+        $warnings[] = 'Unparsed citation locator or issue; preserving Word reference: '.$refText;
+        $id = null;
+    }
     if (!$confident) {
         $warnings[] = 'Uncertain Forms citation boundary; preserving Word text: '.citationText($runs);
         $id = null;
     }
     $refHtml = '';
-    if ($id !== null && !preg_match('/Leabhraiche an t-Seann Tiomnaidh|Tiomnadh Nuadh|\(\d{4}\)/iu', citationText($refRuns))) {
-        try { $refHtml = renderDbReference($dbh, $id, $page, $issue); }
+    if ($id !== null && !preg_match('/Leabhraich(?:e|ean) an t-Seann Tiomnaidh|Tiomnadh Nuadh|\(\d{4}\)/iu', citationText($refRuns))) {
+        $volume = '';
+        if (preg_match('/\s([IVXLCDM]+)(?=\s|$)/u', citationText($refRuns), $vm)) $volume = $vm[1];
+        try { $refHtml = renderDbReference($dbh, $id, $page, $issue, $volume); }
         catch (RuntimeException $e) { $warnings[] = $e->getMessage(); }
     }
     if ($refHtml === '') {
@@ -388,7 +408,7 @@ function citationBodyHtml(PDO $dbh, array $runs, ?string $marker, string $quoteC
             // styled bibliographic text but split a terminal page locator into
             // the same `reference pageref` structure used by database citations.
             $plainRef = implode('', array_map(fn($r) => $r->text, $refRuns));
-            if ($page !== '' && preg_match('/(?:^|\s)'.preg_quote($page, '/').'\s*$/u', $plainRef, $pm, PREG_OFFSET_CAPTURE)) {
+            if ($page !== '' && preg_match('/(?:^|\s)'.preg_quote($page, '/').'\.?\s*$/u', $plainRef, $pm, PREG_OFFSET_CAPTURE)) {
                 $pageByte = $pm[0][1] + (strlen($pm[0][0]) - strlen(ltrim($pm[0][0])));
                 [$bibRuns, $pageRuns] = splitRunsAtOffset($refRuns, $pageByte);
                 foreach ($bibRuns as $r) $refHtml .= runHtml($r, 'reference');
@@ -413,7 +433,7 @@ function citationBodyHtml(PDO $dbh, array $runs, ?string $marker, string $quoteC
 }
 
 function isCitationStart(string $t): bool {
-    return (bool)preg_match('/^\??[ac]?(?:\d{3,4}|\d{2}\.\.|\d{2,4}-\d{2,4})\b/u', $t);
+    return (bool)preg_match('/^\??[ac]?(?:\d{2}\.\.|\d{2,4}-\d{2,4}|\d{3,4})(?=\s|$)/u', $t);
 }
 function senseLabel(string $t): ?array {
     if (preg_match('/^((?:[A-Z](?:\.\d+)*(?:\.[a-z])?|[IVX]+(?:\.\d+)?(?:\.[a-z])?|\d+(?:\.[a-z])?))\.\s*(.*)$/us', $t, $m)) return [$m[1], $m[2]];
@@ -510,11 +530,77 @@ function paraAfterLabel(Para $p, string $label): array {
     return $runs;
 }
 
+function verbHeading(Para $para): ?array {
+    $text = mb_strtolower(rtrim(norm($para->text()), ':'), 'UTF-8');
+    $text = preg_replace('/\s*\/\s*/u', ' / ', $text);
+    $text = preg_replace('/\b([12])\s+(sg|pl)\b/u', '$1$2', $text);
+    $levels = [
+        1 => ['present / future', 'past habitual / conditional', 'past', 'imperative', 'verbal noun', 'verbal adjective'],
+        2 => ['active', 'passive / impersonal'],
+        3 => ['1sg', '2sg', '1pl', '2pl', 'non-personal'],
+        4 => ['independent', 'dependent', 'relative', 'independent / relative'],
+    ];
+    foreach ($levels as $level => $names) {
+        if (!in_array($text, $names, true)) continue;
+        foreach ($para->runs as $run) {
+            if (trim($run->text) === '') continue;
+            if ($level === 4 ? !$run->italic : !$run->bold) return null;
+        }
+        return [$level, $text];
+    }
+    return null;
+}
+
+function publicParagraphs(array $paras, array &$warnings): array {
+    $result = []; $depth = 0;
+    foreach ($paras as $para) {
+        $text = citationText($para->runs);
+        if ($depth && (isCitationStart(trim($text)) || in_array(trim($text), ['Forms', 'Senses'], true))) {
+            $warnings[] = 'Unclosed editorial comment ended before: '.trim($text);
+            $depth = 0;
+        }
+        $offset = 0; $kept = [];
+        while ($offset < strlen($text)) {
+            if (!$depth) {
+                if (!preg_match('/\[DM\s*:/iu', $text, $match, PREG_OFFSET_CAPTURE, $offset)) {
+                    $kept[] = [$offset, strlen($text)]; break;
+                }
+                $start = $match[0][1];
+                $kept[] = [$offset, $start];
+                $warnings[] = 'Omitted editorial discussion: '.trim(substr($text, $start));
+                $offset = $start + strlen($match[0][0]); $depth = 1;
+            }
+            while ($offset < strlen($text) && $depth) {
+                if ($text[$offset] === '[') $depth++;
+                if ($text[$offset] === ']') $depth--;
+                $offset++;
+            }
+        }
+        $runs = []; $pos = 0;
+        foreach ($para->runs as $run) {
+            foreach ($kept as [$start, $end]) {
+                $from = max($start, $pos); $to = min($end, $pos + strlen($run->text));
+                if ($to > $from) { $copy = clone $run; $copy->text = substr($run->text, $from - $pos, $to - $from); $runs[] = $copy; }
+            }
+            $pos += strlen($run->text);
+        }
+        $clean = new Para($runs);
+        if (preg_match('/\[(?!https?\b)[A-Z]{2,}\s*:|\?\?|\ba typo\b|Some examples may belong/iu', $clean->text())) {
+            $warnings[] = 'Possible editorial material or unresolved cross-reference retained: '.$clean->text();
+        }
+        if (!$clean->isBlank()) $result[] = $clean;
+    }
+    if ($depth) $warnings[] = 'Unclosed editorial comment at end of document';
+    return $result;
+}
+
 function buildForms(PDO $dbh, array $paras, array &$warnings): string {
     $start=null;$end=null;
     foreach($paras as $i=>$p){ if(strcasecmp($p->text(),'Forms')===0)$start=$i+1; if(strcasecmp($p->text(),'Senses')===0){$end=$i;break;} }
     if($start===null||$end===null)return '';
     $html=''; $openSections=0; $ulOpen=false; $seenStructuralHeading=false;
+    $verb = false; $levels = [];
+    for ($n=$start; $n<$end; $n++) if (verbHeading($paras[$n]) !== null) { $verb=true; break; }
     for($i=$start;$i<$end;$i++){
         $p=$paras[$i];$t=$p->text(); if($t==='')continue;
         if(isCitationStart($t)){
@@ -542,6 +628,20 @@ function buildForms(PDO $dbh, array $paras, array &$warnings): string {
             continue;
         }
         if($ulOpen){$html.='</ul>';$ulOpen=false;}
+        if ($verb) {
+            $heading = verbHeading($p);
+            if ($heading !== null) {
+                [$level, $name] = $heading;
+                while ($levels && end($levels) >= $level) { $html .= '</section>'; array_pop($levels); }
+                $tag = 'h'.($level + 2);
+                $html .= '<section class="verb-form verb-form-level-'.$level.'"><'.$tag.'>'.esc($name).'</'.$tag.'>';
+                $levels[] = $level;
+            } else {
+                $warnings[] = 'Unclassified verb Forms paragraph retained: '.$t;
+                $html .= '<p>'.richRuns($p->runs, '').'</p>';
+            }
+            continue;
+        }
         $low=mb_strtolower(rtrim($t,':'),'UTF-8');
         if(in_array($low,['singular','plural'],true)){
             $seenStructuralHeading=true;
@@ -564,7 +664,7 @@ function buildForms(PDO $dbh, array $paras, array &$warnings): string {
         }
     }
     if($ulOpen)$html.='</ul>'; if($openSections)$html.=str_repeat('</section>',$openSections);
-    return $html;
+    return $html.str_repeat('</section>', count($levels));
 }
 
 function buildSenseCitation(PDO $dbh, Para $meta, Para $quote, array &$warnings, ?string $markerOverride = null): string {
@@ -634,8 +734,8 @@ function buildSenses(PDO $dbh, array $paras, array &$warnings): string {
         $p=$paras[$i];$t=$p->text(); if($t===''){ $i++; continue; }
         $lab=senseLabel($t);
         if($lab){
-            if($citOpen){$html.='</ul></div>';$citOpen=false;}
-            if($senseOpen){$html.='</li>';$senseOpen=false;}
+            if($citOpen){$html.='</ul>';$citOpen=false;}
+            if($senseOpen){$html.='</div></li>';$senseOpen=false;}
             [$label,$def]=$lab; $id=senseId($label); $currentId=$id;
             $after=paraAfterLabel($p,$label); $depth=labelDepth($label);
             // A pure structural heading (e.g. II. With a modifier.) has no following citation.
@@ -691,9 +791,11 @@ function buildSenses(PDO $dbh, array $paras, array &$warnings): string {
     return $html;
 }
 
-$paras=readDocx($input); $warnings=[];
+if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
+$warnings=[]; $paras=publicParagraphs(readDocx($input), $warnings);
 $forms=buildForms($dbh,$paras,$warnings); $senses=buildSenses($dbh,$paras,$warnings);
 file_put_contents($outDir.'/forms.html',$forms."\n");
 file_put_contents($outDir.'/senses.html',$senses."\n");
 file_put_contents($outDir.'/warnings.txt',implode("\n",$warnings).($warnings?"\n":""));
 fwrite(STDOUT,"Wrote forms.html, senses.html and warnings.txt to $outDir\n");
+}

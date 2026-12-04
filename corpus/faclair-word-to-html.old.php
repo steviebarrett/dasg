@@ -145,8 +145,11 @@ function runHtml(Run $r, string $class = '', bool $markHighlight = false): strin
     $t = esc($r->text);
     if ($markHighlight && $r->highlight) $t = '<mark>'.$t.'</mark>';
     $classes = trim($class.($r->smallCaps ? ' small-caps' : ''));
+    // Keep quote italics inside the classed span so its font-style cannot reset them.
+    $quoteItalic = $r->italic && $class === 'quote';
+    if ($quoteItalic) $t = '<i>'.$t.'</i>';
     $s = $classes !== '' ? '<span class="'.esc($classes).'">'.$t.'</span>' : $t;
-    if ($r->italic) $s = '<i>'.$s.'</i>';
+    if ($r->italic && !$quoteItalic) $s = '<i>'.$s.'</i>';
     if ($r->bold) $s = '<strong>'.$s.'</strong>';
     if ($r->href) $s = '<a href="'.esc($r->href).'">'.$s.'</a>';
     return $s;
@@ -238,27 +241,28 @@ function renderDbReference(PDO $dbh, string $id, string $page, string $issue = '
     return $html;
 }
 
+/** Shared syntax for citation issue labels and locators. */
+function citationIssuePattern(): string {
+    return 'No\.\s*\d+\.?';
+}
+function citationLocatorPattern(): string {
+    return '(?:\[no page number\]|\d+[A-Za-z]?(?:\s*[:.-]\s*\d+)?)';
+}
+
 /** Split Word reference runs into a page value and optional issue. Database supplies title/author/volume. */
 function referenceDetails(array $runs): array {
     $plain = norm(implode('', array_map(fn($r) => $r->text, $runs)));
 
-    // The database supplies the canonical title and volume, but issue information
-    // (e.g. "No. 40.") belongs to the individual citation in the Word document.
-    // Extract the final page first, then look immediately before it for a numbered issue.
+    // Parse a numbered issue before the generic locator: otherwise "24. 185"
+    // is mistaken for a compound page reference and the issue label is lost.
     $page = '';
     $issue = '';
-
-    if (preg_match('/(?:^|\s)(\[no page number\]|\d+[A-Za-z]?(?:[.:-]\d+)?)(?:\s*)$/u', $plain, $m, PREG_OFFSET_CAPTURE)) {
-        $page = $m[1][0];
-        $pagePos = $m[1][1];
-        $beforePage = rtrim(substr($plain, 0, $pagePos));
-
-        // Mac-Talla, An Deo-gréine, etc.: "II No. 40. 306".
-        // Keep the terminal full stop as part of the issue label so the rendered
-        // reference becomes, for example, "Mac-Talla II No. 40. 306".
-        if (preg_match('/(?:^|\s)(No\.\s*\d+\.)\s*$/ui', $beforePage, $im)) {
-            $issue = preg_replace('/\s+/u', ' ', trim($im[1]));
-        }
+    $locator = citationLocatorPattern();
+    if (preg_match('/(?:^|\s)('.citationIssuePattern().')(?:\s+('.$locator.'))?\s*$/ui', $plain, $m)) {
+        $issue = $m[1];
+        $page = $m[2] ?? '';
+    } elseif (preg_match('/(?:^|\s)('.$locator.')\s*$/u', $plain, $m)) {
+        $page = $m[1];
     }
 
     return [$page, $issue];
@@ -284,62 +288,63 @@ function splitRunsAtOffset(array $runs, int $offset): array {
         $pos += $len;
     }
     // The separator belongs to neither semantic field.
+    while ($left && trim(end($left)->text) === '') array_pop($left);
+    while ($right && trim($right[0]->text) === '') array_shift($right);
     if ($left) $left[count($left)-1]->text = rtrim($left[count($left)-1]->text);
     if ($right) $right[0]->text = ltrim($right[0]->text);
     return [$left,$right];
+}
+
+function citationText(array $runs): string {
+    return implode('', array_map(fn($r) => $r->text, $runs));
+}
+
+/** Parse the locator from the start of the post-title text, never from quotation words. */
+function partitionCitation(array $runs, bool $forms): array {
+    if (!$forms) return [$runs, [], true];
+    $highlight = null; $pos = 0; $titleEnd = null;
+    foreach ($runs as $r) {
+        if ($r->highlight) { $highlight = $pos; break; }
+        $pos += strlen($r->text);
+        if ($r->italic && trim($r->text) !== '') $titleEnd = $pos;
+    }
+    $full = citationText($runs);
+    $limit = $highlight ?? strlen($full);
+    if ($titleEnd !== null) {
+        $tail = substr($full, $titleEnd, $limit - $titleEnd);
+        // Publication year, Roman volume, issue, biblical book and locator.
+        $prefix = '(?:\s+\(\d{4}\))?(?:\s+[IVXLCDM]+(?=\s|$))?(?:\s+'.citationIssuePattern().')?';
+        $locator = citationLocatorPattern();
+        $bible = preg_match('/Leabhraiche an t-Seann Tiomnaidh|Tiomnadh Nuadh/iu', substr($full, 0, $titleEnd));
+        $book = $bible ? '(?:\s+(?:[1-3]\s+)?[\p{L}]+\.?)?' : '';
+        if (preg_match('/^'.$prefix.$book.'\s+'.$locator.'(?=\s|$)/iu', $tail, $m)) {
+            $boundary = $titleEnd + strlen($m[0]);
+            return [...splitRunsAtOffset($runs, $boundary), true];
+        }
+        // A formatted title followed by a publication year can have no page.
+        if (preg_match('/^'.$prefix.'/u', $tail, $m) && $highlight !== null) {
+            $boundary = $titleEnd + strlen($m[0]);
+            // Keep the original bibliography when no locator can be established.
+            return [...splitRunsAtOffset($runs, $boundary), preg_match('/\(\d{4}\)/', $m[0]) === 1];
+        }
+    }
+    // Without reliable title formatting, retain the original text rather than
+    // replacing an uncertain reference with database metadata.
+    return [...splitRunsAtOffset($runs, $limit), false];
 }
 
 function citationBodyHtml(PDO $dbh, array $runs, ?string $marker, string $quoteClass, bool $forms, array &$warnings): string {
     $id = corpusId($marker);
     $externalHref = ($marker && preg_match('/^https?:\/\//i', $marker)) ? $marker : null;
 
-    $quoteStart = null;
-    if ($forms) foreach ($runs as $k=>$r) if ($r->highlight) { $quoteStart=$k; break; }
-    if ($quoteStart === null) $quoteStart = count($runs);
-    $refRuns = array_slice($runs, 0, $quoteStart);
-    $quoteRuns = array_slice($runs, $quoteStart);
-
-    // In Forms citations the quotation can begin BEFORE the highlighted form.
-    // Word normally separates the bibliographic reference from the quotation
-    // with a run of two or more spaces.  Previously everything before <mark>
-    // was treated as reference data, so text such as "Bithidh do " vanished
-    // when the DB-generated reference replaced those Word runs.
-    if ($forms && $refRuns) {
-        $pre = implode('', array_map(fn($r) => $r->text, $refRuns));
-        if (preg_match_all('/\s{2,}/u', $pre, $mm, PREG_OFFSET_CAPTURE) && !empty($mm[0])) {
-            $last = end($mm[0]);
-            $boundary = $last[1] + strlen($last[0]);
-            [$bibRuns, $preQuoteRuns] = splitRunsAtOffset($refRuns, $boundary);
-            if ($preQuoteRuns) {
-                $refRuns = $bibRuns;
-                $quoteRuns = array_merge($preQuoteRuns, $quoteRuns);
-            }
-        }
-    }
-
-    // Some Word Forms entries use only ONE space between the final page
-    // locator and the quotation (e.g. "III 149 Cha b’e an ...").  Recover
-    // that boundary before asking the database to replace the bibliography.
-    // Only inspect text before the first highlighted form; keep its styling.
-    if ($forms && $refRuns) {
-        $pre = implode('', array_map(fn($r) => $r->text, $refRuns));
-        if (preg_match_all('/(?:^|\s)(\[no page number\]|\d+[A-Za-z]?(?:[.:-]\d+)?)(\s+)(?=\p{L})/u', $pre, $matches, PREG_OFFSET_CAPTURE)) {
-            $last = end($matches[0]);
-            $boundary = $last[1] + strlen($last[0]);
-            // A valid locator must leave actual pre-highlight quotation text.
-            if (trim(substr($pre, $boundary)) !== '') {
-                [$bibRuns, $preQuoteRuns] = splitRunsAtOffset($refRuns, $boundary);
-                if ($preQuoteRuns) {
-                    $refRuns = $bibRuns;
-                    $quoteRuns = array_merge($preQuoteRuns, $quoteRuns);
-                }
-            }
-        }
-    }
-
+    [$refRuns, $quoteRuns, $confident] = partitionCitation($runs, $forms);
     [$page,$issue] = referenceDetails($refRuns);
+    if (!$confident) {
+        $warnings[] = 'Uncertain Forms citation boundary; preserving Word text: '.citationText($runs);
+        $id = null;
+    }
     $refHtml = '';
-    if ($id !== null) {
+    if ($id !== null && !preg_match('/Leabhraiche an t-Seann Tiomnaidh|Tiomnadh Nuadh|\(\d{4}\)/iu', citationText($refRuns))) {
         try { $refHtml = renderDbReference($dbh, $id, $page, $issue); }
         catch (RuntimeException $e) { $warnings[] = $e->getMessage(); }
     }
@@ -387,15 +392,20 @@ function citationBodyHtml(PDO $dbh, array $runs, ?string $marker, string $quoteC
                 $pageByte = $pm[0][1] + (strlen($pm[0][0]) - strlen(ltrim($pm[0][0])));
                 [$bibRuns, $pageRuns] = splitRunsAtOffset($refRuns, $pageByte);
                 foreach ($bibRuns as $r) $refHtml .= runHtml($r, 'reference');
+                if (corpusId($marker) !== null && $refHtml !== '') $refHtml = '<a target="_blank" rel="noopener noreferrer" href="'.esc(corpusHref($marker)).'">'.$refHtml.'</a>';
                 $refHtml = rtrim($refHtml);
                 if ($refHtml !== '') $refHtml .= '<span class="reference"> </span>';
                 $refHtml .= '<span class="reference pageref">'.esc($page).'</span>';
             } else {
                 foreach ($refRuns as $r) $refHtml .= runHtml($r, 'reference');
+                if (corpusId($marker) !== null && $refHtml !== '') $refHtml = '<a target="_blank" rel="noopener noreferrer" href="'.esc(corpusHref($marker)).'">'.$refHtml.'</a>';
             }
         }
     }
 
+    if ($forms && !str_contains($refHtml, 'class="reference pageref"')) {
+        $refHtml .= '<span class="reference"> </span><span class="reference pageref">&nbsp;</span>';
+    }
     $q=''; foreach ($quoteRuns as $r) $q .= runHtml($r, $quoteClass, $forms);
     // Match the established Forms HTML: the separator between the completed
     // reference/pageref and quotation is a literal space, not another reference span.
